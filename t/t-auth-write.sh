@@ -83,3 +83,43 @@ begin_test "auth-write: denied upload aborts push"
   refute_server_object "$reponame" "$secret_oid"
 )
 end_test
+
+begin_test "auth-write: allowed paths upload normally under policy"
+(
+  set -e
+  trap clear_auth_policy EXIT
+
+  reponame="t-auth-write-allow"
+  setup_remote_repo "$reponame"
+  clone_repo "$reponame" "$reponame"
+
+  clear_auth_policy
+
+  git lfs track "*.bin"
+  mkdir -p public
+  printf 'public alpha push' > public/a.bin
+  printf 'public beta push'  > public/b.bin
+
+  a_oid=$(calc_oid 'public alpha push')
+  b_oid=$(calc_oid 'public beta push')
+
+  git add .gitattributes public
+  git commit -m "add allowed files"
+
+  # Apply policy: "user" may upload all of public/**. The push must
+  # succeed end-to-end and both objects must land on the server. This
+  # guards against the path-in-error-wrapping change accidentally
+  # turning successful upload responses into errors.
+  write_auth_policy "$reponame" '{
+    "user": {
+      "download": ["**"],
+      "upload":   ["public/**"]
+    }
+  }'
+
+  git push origin main
+
+  assert_server_object "$reponame" "$a_oid"
+  assert_server_object "$reponame" "$b_oid"
+)
+end_test
