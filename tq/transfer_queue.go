@@ -129,7 +129,11 @@ func (b batch) Concat(other batch, size int) (left, right batch, minWait time.Du
 func (b batch) ToTransfers() []*Transfer {
 	transfers := make([]*Transfer, 0, len(b))
 	for _, t := range b {
-		transfers = append(transfers, &Transfer{Oid: t.Oid, Size: t.Size})
+		// Include Name (the relative repo path) in the wire payload so
+		// the LFS server can apply path-level authorization policies.
+		// The Batch API spec permits "name" on request objects and
+		// `omitempty` keeps it absent when callers do not set one.
+		transfers = append(transfers, &Transfer{Oid: t.Oid, Size: t.Size, Name: t.Name})
 	}
 	return transfers
 }
