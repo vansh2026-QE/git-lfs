@@ -29,6 +29,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"regexp"
 	"sort"
 	"strconv"
@@ -191,6 +192,7 @@ func writeTestStateFile(contents []byte, envVar, defaultFilename string) string 
 type lfsObject struct {
 	Oid           string              `json:"oid,omitempty"`
 	Size          int64               `json:"size,omitempty"`
+	Name          string              `json:"name,omitempty"`
 	Authenticated bool                `json:"authenticated,omitempty"`
 	Actions       map[string]*lfsLink `json:"actions,omitempty"`
 	Links         map[string]*lfsLink `json:"_links,omitempty"`
@@ -394,6 +396,113 @@ type batchResp struct {
 	HashAlgorithm string      `json:"hash_algo,omitempty"`
 }
 
+// authPolicy holds an opt-in path-level read/write policy used by integration
+// tests for the auth-middleware feature.
+//
+// The hook is dormant unless a JSON policy file is present at
+// $LFSTEST_DIR/auth-policy.json (or wherever LFSTEST_AUTH_POLICY points). When
+// present, the file is consulted on every batch request to decide whether
+// each (user, operation, path) triple is allowed, scoped by repo so that
+// parallel test runs can isolate their policies by using unique repo names.
+//
+// File format:
+//
+//	{
+//	  "<reponame>": {
+//	    "<username>": {
+//	      "download": ["public/**", "shared/readme.txt"],
+//	      "upload":   ["public/drafts/**"]
+//	    }
+//	  }
+//	}
+//
+// Pattern conventions: "**" matches anything including slashes; "<prefix>/**"
+// matches anything under prefix; otherwise path.Match semantics apply. A
+// repo absent from the policy is not governed (default-allow); a user absent
+// within a governed repo, a missing operation, or an empty pattern list denies
+// access.
+type authPolicy map[string]map[string]map[string][]string
+
+// policyFilePath returns the path to the auth-policy JSON file, honouring an
+// explicit LFSTEST_AUTH_POLICY override and otherwise falling back to a
+// conventional file next to the shared test state under LFSTEST_DIR. Returns
+// "" only when no LFSTEST_DIR is known, in which case the hook is dormant.
+func policyFilePath() string {
+	if explicit := os.Getenv("LFSTEST_AUTH_POLICY"); explicit != "" {
+		return explicit
+	}
+	if repoDir == "" {
+		return ""
+	}
+	return repoDir + "/auth-policy.json"
+}
+
+// checkAuthPolicy returns (denied, message). When no policy file exists or
+// the repo is not listed in the file, always returns (false, "") so default
+// test behavior is unchanged.
+func checkAuthPolicy(r *http.Request, repo, op, name, ref string) (bool, string) {
+	policyFile := policyFilePath()
+	if policyFile == "" {
+		return false, ""
+	}
+
+	by, err := os.ReadFile(policyFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, ""
+		}
+		return true, fmt.Sprintf("policy: cannot read policy file: %s", err)
+	}
+
+	var p authPolicy
+	if err := json.Unmarshal(by, &p); err != nil {
+		return true, fmt.Sprintf("policy: invalid policy file: %s", err)
+	}
+
+	repoPolicy, governed := p[repo]
+	if !governed {
+		return false, ""
+	}
+
+	_, user, _, _ := extractAuth(r.Header.Get("Authorization"))
+	if user == "" {
+		return true, fmt.Sprintf("policy: %s denied for anonymous user on %q", op, name)
+	}
+
+	userPolicy, ok := repoPolicy[user]
+	if !ok {
+		return true, fmt.Sprintf("policy: user %q is not authorized for repo %q", user, repo)
+	}
+
+	patterns, ok := userPolicy[op]
+	if !ok {
+		return true, fmt.Sprintf("policy: user %q has no %s grants in repo %q", user, op, repo)
+	}
+
+	for _, pat := range patterns {
+		if matchPolicyPattern(pat, name) {
+			return false, ""
+		}
+	}
+	return true, fmt.Sprintf("policy: %s denied for user %q on path %q (repo %q, ref %q)", op, user, name, repo, ref)
+}
+
+// matchPolicyPattern matches a path against a single glob:
+//   - "**" matches anything (including the empty path).
+//   - "<prefix>/**" matches any path beginning with "<prefix>/".
+//   - Otherwise path.Match semantics apply (so "*" does not cross "/").
+func matchPolicyPattern(pat, name string) bool {
+	if pat == "**" {
+		return true
+	}
+	if strings.HasSuffix(pat, "/**") {
+		prefix := strings.TrimSuffix(pat, "/**")
+		return strings.HasPrefix(name, prefix+"/")
+	}
+	ok, _ := path.Match(pat, name)
+	return ok
+}
+
 func lfsBatchHandler(w http.ResponseWriter, r *http.Request, id, repo string) {
 	checkingObject := r.Header.Get("X-Check-Object") == "1"
 	if !checkingObject && repo == "batchunsupported" {
@@ -491,8 +600,23 @@ func lfsBatchHandler(w http.ResponseWriter, r *http.Request, id, repo string) {
 		handler := oidHandlers[obj.Oid]
 		action := objs.Operation
 
+		// Opt-in path-level policy check (dormant unless an auth-policy file
+		// is present at $LFSTEST_DIR/auth-policy.json with an entry for this
+		// repo). Denies before any storage action is minted, so the client
+		// never receives an upload/download URL for disallowed objects.
+		if denied, msg := checkAuthPolicy(r, repo, action, obj.Name, objs.RefName()); denied {
+			res = append(res, lfsObject{
+				Oid:  obj.Oid,
+				Size: obj.Size,
+				Name: obj.Name,
+				Err:  &lfsError{Code: 403, Message: msg},
+			})
+			continue
+		}
+
 		o := lfsObject{
 			Size:    obj.Size,
+			Name:    obj.Name,
 			Actions: make(map[string]*lfsLink),
 		}
 
