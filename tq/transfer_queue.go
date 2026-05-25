@@ -701,6 +701,14 @@ func (q *TransferQueue) enqueueAndCollectRetriesFor(batch batch) (batch, error) 
 			if q.shouldTreatAsDeclined(o.Error.Code) {
 				err = errors.NewDownloadDeclinedError(o.Error,
 					tr.Tr.Get("[%v] %v", o.Oid, o.Error.Message))
+			} else if q.direction == Upload && o.Name != "" {
+				// On the upload direction we know the repo-relative
+				// path because the client populated Transfer.Name on
+				// the request (see batch.ToTransfers); echoing it back
+				// in the user-visible error makes server-side policy
+				// denials actionable ("which file was rejected?")
+				// instead of forcing the user to map an OID to a path.
+				err = errors.Wrapf(o.Error, "[%s %v] %v", o.Name, o.Oid, o.Error.Message)
 			} else {
 				err = errors.Wrapf(o.Error, "[%v] %v", o.Oid, o.Error.Message)
 			}

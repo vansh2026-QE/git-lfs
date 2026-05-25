@@ -70,6 +70,13 @@ begin_test "auth-write: denied upload aborts push"
 
   [ "$status" -ne 0 ]
 
+  # The user-visible error must name the denied path (not just the
+  # OID), so policy denials are actionable without a manual OID->path
+  # lookup. tq/transfer_queue.go echoes Transfer.Name back into the
+  # wrapped error on the upload direction; the server includes it in
+  # the per-object error response.
+  grep -F "secret/no.bin" push.log
+
   # And the denied object must NOT be present on the server: the batch
   # response carried a 403 in the per-object error block, so no upload
   # action was minted and no bytes were ever transferred.
