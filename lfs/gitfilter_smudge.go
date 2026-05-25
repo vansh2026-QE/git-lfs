@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 
 	"github.com/git-lfs/git-lfs/v3/config"
 	"github.com/git-lfs/git-lfs/v3/errors"
@@ -112,7 +111,11 @@ func (f *GitFilter) downloadFile(writer io.Writer, ptr *Pointer, workingfile, me
 		tq.RemoteRef(f.RemoteRef()),
 		tq.WithBatchSize(f.cfg.TransferBatchSize()),
 	)
-	q.Add(filepath.Base(workingfile), mediafile, ptr.Oid, ptr.Size, false, nil)
+	// Pass the full relative path (not just the basename) so the LFS server
+	// can apply path-level authorization policies. Other call sites
+	// (`fetch`, `uploader`) already send the full path; this keeps smudge
+	// consistent.
+	q.Add(workingfile, mediafile, ptr.Oid, ptr.Size, false, nil)
 	q.Wait()
 
 	if errs := q.Errors(); len(errs) > 0 {
@@ -135,7 +138,7 @@ func (f *GitFilter) downloadFileFallBack(writer io.Writer, ptr *Pointer, working
 			tq.RemoteRef(f.RemoteRef()),
 			tq.WithBatchSize(f.cfg.TransferBatchSize()),
 		)
-		q.Add(filepath.Base(workingfile), mediafile, ptr.Oid, ptr.Size, false, nil)
+		q.Add(workingfile, mediafile, ptr.Oid, ptr.Size, false, nil)
 		q.Wait()
 
 		if errs := q.Errors(); len(errs) > 0 {
