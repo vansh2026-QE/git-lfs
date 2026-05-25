@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -220,6 +222,50 @@ type TransferQueue struct {
 	// an HTTP 422 response indicating that their upload destination does
 	// not support Content-Type detection.
 	unsupportedContentType bool
+
+	// skipCodesOnce ensures we parse lfs.skipdownloaderrorcodes from the
+	// git environment at most once per queue.
+	skipCodesOnce sync.Once
+	// skipDownloadErrorCodes is the parsed set of per-object error codes
+	// returned by the LFS Batch API that should be classified as a
+	// "download declined" (silently leave file as a pointer) rather than
+	// as a hard transfer failure. See config.Configuration.SkipDownloadErrorCodes.
+	skipDownloadErrorCodes map[int]bool
+}
+
+// shouldTreatAsDeclined returns true when a per-object error from the LFS
+// Batch API should be surfaced as a DownloadDeclinedError instead of a
+// generic transfer error, allowing the smudge filter to leave the working
+// tree file as a pointer rather than aborting the operation. Only meaningful
+// for download operations; uploads always fail loudly so push aborts cleanly.
+func (q *TransferQueue) shouldTreatAsDeclined(code int) bool {
+	if q.direction != Download {
+		return false
+	}
+	q.skipCodesOnce.Do(func() {
+		env := q.manifest.APIClient().GitEnv()
+		if env == nil {
+			return
+		}
+		raw, _ := env.Get("lfs.skipdownloaderrorcodes")
+		if raw == "" {
+			return
+		}
+		codes := make(map[int]bool)
+		for _, part := range strings.Split(raw, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			n, err := strconv.Atoi(part)
+			if err != nil {
+				continue
+			}
+			codes[n] = true
+		}
+		q.skipDownloadErrorCodes = codes
+	})
+	return q.skipDownloadErrorCodes[code]
 }
 
 // objects holds a set of objects.
@@ -651,7 +697,14 @@ func (q *TransferQueue) enqueueAndCollectRetriesFor(batch batch) (batch, error) 
 
 	for _, o := range bRes.Objects {
 		if o.Error != nil {
-			q.errorc <- errors.Wrapf(o.Error, "[%v] %v", o.Oid, o.Error.Message)
+			var err error
+			if q.shouldTreatAsDeclined(o.Error.Code) {
+				err = errors.NewDownloadDeclinedError(o.Error,
+					tr.Tr.Get("[%v] %v", o.Oid, o.Error.Message))
+			} else {
+				err = errors.Wrapf(o.Error, "[%v] %v", o.Oid, o.Error.Message)
+			}
+			q.errorc <- err
 			q.Skip(o.Size)
 			q.wait.Done()
 

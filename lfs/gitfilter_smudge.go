@@ -112,14 +112,13 @@ func (f *GitFilter) downloadFile(writer io.Writer, ptr *Pointer, workingfile, me
 		tq.WithBatchSize(f.cfg.TransferBatchSize()),
 	)
 	// Pass the full relative path (not just the basename) so the LFS server
-	// can apply path-level authorization policies. Other call sites
-	// (`fetch`, `uploader`) already send the full path; this keeps smudge
-	// consistent.
+	// can apply path-level authorization policies. Other call sites already
+	// send the full path; this keeps smudge consistent.
 	q.Add(workingfile, mediafile, ptr.Oid, ptr.Size, false, nil)
 	q.Wait()
 
 	if errs := q.Errors(); len(errs) > 0 {
-		return 0, errors.Wrap(errors.Join(errs...), tr.Tr.Get("Error downloading %s (%s)", workingfile, ptr.Oid))
+		return 0, wrapDownloadErrors(errs, workingfile, ptr.Oid)
 	}
 
 	return f.readLocalFile(writer, ptr, mediafile, workingfile, nil)
@@ -142,7 +141,7 @@ func (f *GitFilter) downloadFileFallBack(writer io.Writer, ptr *Pointer, working
 		q.Wait()
 
 		if errs := q.Errors(); len(errs) > 0 {
-			wrappedError := errors.Wrap(errors.Join(errs...), tr.Tr.Get("Error downloading %s (%s)", workingfile, ptr.Oid))
+			wrappedError := wrapDownloadErrors(errs, workingfile, ptr.Oid)
 			if index >= len(remotes)-1 {
 				return 0, wrappedError
 			} else {
@@ -156,6 +155,24 @@ func (f *GitFilter) downloadFileFallBack(writer io.Writer, ptr *Pointer, working
 		}
 	}
 	return 0, errors.Wrap(errors.New(tr.Tr.Get("No known remotes")), tr.Tr.Get("Error downloading %s (%s)", workingfile, ptr.Oid))
+}
+
+// wrapDownloadErrors combines errors from a single-object download attempt
+// into one error suitable for the smudge filter. If any of the underlying
+// errors is a DownloadDeclinedError (e.g. the server returned a per-object
+// 403 in the batch response and the user has lfs.skipdownloaderrorcodes
+// configured to include 403), the returned error is itself a
+// DownloadDeclinedError so SmudgeToFile leaves the working file as a
+// pointer placeholder instead of erroring out.
+func wrapDownloadErrors(errs []error, workingfile, oid string) error {
+	joined := errors.Join(errs...)
+	for _, e := range errs {
+		if errors.IsDownloadDeclinedError(e) {
+			return errors.NewDownloadDeclinedError(joined,
+				tr.Tr.Get("Download declined for %s (%s)", workingfile, oid))
+		}
+	}
+	return errors.Wrap(joined, tr.Tr.Get("Error downloading %s (%s)", workingfile, oid))
 }
 
 func (f *GitFilter) readLocalFile(writer io.Writer, ptr *Pointer, mediafile string, workingfile string, cb tools.CopyCallback) (int64, error) {

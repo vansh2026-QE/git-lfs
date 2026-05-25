@@ -132,6 +132,13 @@ func smudge(gf *lfs.GitFilter, to io.Writer, from io.Reader, filename string, sk
 
 	if err != nil {
 		ptr.Encode(to)
+		if errors.IsDownloadDeclinedError(err) {
+			// Server-side path-level policy explicitly declined the
+			// download (see lfs.skipdownloaderrorcodes). The pointer
+			// has been re-emitted above; treat as a successful smudge
+			// so checkout completes without aborting the operation.
+			return n, nil
+		}
 		var oid string = ptr.Oid
 		if len(oid) >= 7 {
 			oid = oid[:7]
