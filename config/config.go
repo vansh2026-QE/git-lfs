@@ -335,6 +335,38 @@ func (c *Configuration) SkipDownloadErrors() bool {
 	return c.Os.Bool("GIT_LFS_SKIP_DOWNLOAD_ERRORS", false) || c.Git.Bool("lfs.skipdownloaderrors", false)
 }
 
+// SkipDownloadErrorCodes returns the set of LFS Batch API per-object error
+// codes that should be treated as "download declined" (i.e. the file is left
+// as a pointer in the working tree) rather than as a hard transfer failure.
+//
+// Configured via the comma-separated git config key
+// `lfs.skipdownloaderrorcodes` (e.g. "403,451"). Used to silently honour
+// server-side path-level read policies: when the server returns a 403 for an
+// object the user is not authorized to read, the smudge filter writes a
+// placeholder pointer instead of aborting the operation.
+//
+// Returns an empty map when unset, in which case all per-object errors are
+// fatal (the historical default behavior).
+func (c *Configuration) SkipDownloadErrorCodes() map[int]bool {
+	raw, _ := c.Git.Get("lfs.skipdownloaderrorcodes")
+	if raw == "" {
+		return nil
+	}
+	codes := make(map[int]bool)
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		n, err := strconv.Atoi(part)
+		if err != nil {
+			continue
+		}
+		codes[n] = true
+	}
+	return codes
+}
+
 func (c *Configuration) SetLockableFilesReadOnly() bool {
 	return c.Os.Bool("GIT_LFS_SET_LOCKABLE_READONLY", true) && c.Git.Bool("lfs.setlockablereadonly", true)
 }

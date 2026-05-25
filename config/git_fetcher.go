@@ -190,6 +190,7 @@ var safeKeys = []string{
 	"lfs.gitprotocol",
 	"lfs.locksverify",
 	"lfs.pushurl",
+	"lfs.skipdownloaderrorcodes",
 	"lfs.skipdownloaderrors",
 	"lfs.url",
 }
