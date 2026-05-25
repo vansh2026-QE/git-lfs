@@ -123,3 +123,72 @@ begin_test "auth-write: allowed paths upload normally under policy"
   assert_server_object "$reponame" "$b_oid"
 )
 end_test
+
+begin_test "auth-write: mixed allow/deny in same batch aborts the ref push"
+(
+  set -e
+  trap clear_auth_policy EXIT
+
+  reponame="t-auth-write-mixed"
+  setup_remote_repo "$reponame"
+  clone_repo "$reponame" "$reponame"
+
+  clear_auth_policy
+
+  git lfs track "*.bin"
+  mkdir -p public secret
+  printf 'public ok bytes'   > public/ok.bin
+  printf 'secret deny bytes' > secret/no.bin
+
+  no_oid=$(calc_oid 'secret deny bytes')
+
+  git add .gitattributes public secret
+  git commit -m "add public and secret files in one commit"
+  local_sha=$(git rev-parse HEAD)
+
+  # Apply policy: "user" may upload public/** only. The single commit
+  # contains one allowed and one denied LFS object in the same batch
+  # request.
+  write_auth_policy "$reponame" '{
+    "user": {
+      "download": ["**"],
+      "upload":   ["public/**"]
+    }
+  }'
+
+  set +e
+  git push origin main >push.log 2>&1
+  status=$?
+  set -e
+
+  cat push.log
+
+  # 1. The push must exit non-zero so callers / CI / pre-push hooks see
+  #    a clean failure signal.
+  [ "$status" -ne 0 ]
+
+  # 2. The error output names the denied path (the wrapping change in
+  #    tq/transfer_queue.go for the upload direction).
+  grep -F "secret/no.bin" push.log
+
+  # 3. The denied LFS object never reaches the server: per-object 403
+  #    in the batch response means no upload action was minted and no
+  #    bytes were ever transferred.
+  refute_server_object "$reponame" "$no_oid"
+
+  # 4. Crucially, the remote ref did NOT update. git-lfs's pre-push
+  #    hook returns non-zero, which causes git to abort the ref push,
+  #    so the new commit is not visible on origin. This is the real
+  #    "no half-push" guarantee:
+  #
+  #    - We do NOT claim the allowed LFS object stayed off the server.
+  #      The current LFS client uploads allowed-direction objects in a
+  #      mixed batch in parallel with surfacing per-object errors, so
+  #      public/ok.bin's bytes may land in storage as an orphan.
+  #    - We DO guarantee the new commit is not advertised by origin,
+  #      so no other clone will ever see a tree referencing partial
+  #      LFS content.
+  remote_main=$(git ls-remote origin main | awk '{print $1}')
+  [ "$remote_main" != "$local_sha" ]
+)
+end_test
