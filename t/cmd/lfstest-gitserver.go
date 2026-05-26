@@ -574,6 +574,43 @@ func lfsBatchHandler(w http.ResponseWriter, r *http.Request, id, repo string) {
 		}
 	}
 
+	// Atomic upload-batch policy pre-pass.
+	//
+	// Without this, mixed-allow/deny batches are processed object-by-object
+	// in the loop below: denied objects become per-object 403s while allowed
+	// siblings still get an upload action. The client aborts the push (so
+	// the git ref does not advance), but it has already uploaded the
+	// allowed bytes, leaving them in storage as orphans.
+	//
+	// To prevent that, when the operation is "upload" and at least one
+	// object is denied by policy, reject the whole batch with a top-level
+	// 403 before any upload action is minted. The shape mirrors the
+	// branch-required rejection a few lines above so a single client
+	// pathway (lfshttp.NewStatusCodeError on the batch response) handles
+	// both. The download direction is intentionally untouched: per-object
+	// denials there power the "leave file as a pointer" UX gated by
+	// lfs.skipdownloaderrorcodes.
+	if objs.Operation == "upload" {
+		var deniedPaths []string
+		for _, obj := range objs.Objects {
+			if denied, _ := checkAuthPolicy(r, repo, "upload", obj.Name, objs.RefName()); denied {
+				deniedPaths = append(deniedPaths, obj.Name)
+			}
+		}
+		if len(deniedPaths) > 0 {
+			_, user, _, _ := extractAuth(r.Header.Get("Authorization"))
+			combined := fmt.Sprintf(
+				"policy: upload denied; user %q cannot push the following paths to repo %q on ref %q: %s",
+				user, repo, objs.RefName(), strings.Join(deniedPaths, ", "),
+			)
+			w.WriteHeader(403)
+			json.NewEncoder(w).Encode(struct {
+				Message string `json:"message"`
+			}{combined})
+			return
+		}
+	}
+
 	res := []lfsObject{}
 	testingChunked := testingChunkedTransferEncoding(r)
 	testingTus := testingTusUploadInBatchReq(r)
@@ -604,14 +641,24 @@ func lfsBatchHandler(w http.ResponseWriter, r *http.Request, id, repo string) {
 		// is present at $LFSTEST_DIR/auth-policy.json with an entry for this
 		// repo). Denies before any storage action is minted, so the client
 		// never receives an upload/download URL for disallowed objects.
-		if denied, msg := checkAuthPolicy(r, repo, action, obj.Name, objs.RefName()); denied {
-			res = append(res, lfsObject{
-				Oid:  obj.Oid,
-				Size: obj.Size,
-				Name: obj.Name,
-				Err:  &lfsError{Code: 403, Message: msg},
-			})
-			continue
+		//
+		// For uploads, the atomicity pre-pass above is the single decision
+		// point: it either rejected the whole batch (some object denied) or
+		// confirmed every object is allowed. Re-running checkAuthPolicy here
+		// for uploads would be redundant work plus a duplicate file read +
+		// JSON parse per object. For downloads, partial per-object denial is
+		// the intended UX behind lfs.skipdownloaderrorcodes, so the
+		// per-object check stays on that path.
+		if action != "upload" {
+			if denied, msg := checkAuthPolicy(r, repo, action, obj.Name, objs.RefName()); denied {
+				res = append(res, lfsObject{
+					Oid:  obj.Oid,
+					Size: obj.Size,
+					Name: obj.Name,
+					Err:  &lfsError{Code: 403, Message: msg},
+				})
+				continue
+			}
 		}
 
 		o := lfsObject{
