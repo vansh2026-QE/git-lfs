@@ -399,49 +399,41 @@ type batchResp struct {
 // authPolicy holds an opt-in path-level read/write policy used by integration
 // tests for the auth-middleware feature.
 //
-// The hook is dormant unless a JSON policy file is present at
-// $LFSTEST_DIR/auth-policy.json (or wherever LFSTEST_AUTH_POLICY points). When
-// present, the file is consulted on every batch request to decide whether
-// each (user, operation, path) triple is allowed, scoped by repo so that
-// parallel test runs can isolate their policies by using unique repo names.
+// The hook is dormant unless a per-repo JSON policy file is present at
+// $LFSTEST_DIR/auth-policy-<reponame>.json. The file is consulted on every
+// batch request to decide whether each (user, operation, path) triple is
+// allowed. Scoping the file by reponame lets parallel test workers operate
+// without racing on a single shared file.
 //
-// File format:
+// File format (one file per repo, no outer reponame layer):
 //
 //	{
-//	  "<reponame>": {
-//	    "<username>": {
-//	      "download": ["public/**", "shared/readme.txt"],
-//	      "upload":   ["public/drafts/**"]
-//	    }
+//	  "<username>": {
+//	    "download": ["public/**", "shared/readme.txt"],
+//	    "upload":   ["public/drafts/**"]
 //	  }
 //	}
 //
 // Pattern conventions: "**" matches anything including slashes; "<prefix>/**"
 // matches anything under prefix; otherwise path.Match semantics apply. A
-// repo absent from the policy is not governed (default-allow); a user absent
-// within a governed repo, a missing operation, or an empty pattern list denies
-// access.
-type authPolicy map[string]map[string]map[string][]string
+// repo whose policy file is absent is not governed (default-allow); a user
+// absent within a governed repo, a missing operation, or an empty pattern
+// list denies access.
+type authPolicy map[string]map[string][]string
 
-// policyFilePath returns the path to the auth-policy JSON file, honouring an
-// explicit LFSTEST_AUTH_POLICY override and otherwise falling back to a
-// conventional file next to the shared test state under LFSTEST_DIR. Returns
-// "" only when no LFSTEST_DIR is known, in which case the hook is dormant.
-func policyFilePath() string {
-	if explicit := os.Getenv("LFSTEST_AUTH_POLICY"); explicit != "" {
-		return explicit
-	}
+// policyFilePath returns the path to the per-repo auth-policy JSON file. It
+// returns "" when no LFSTEST_DIR is known, in which case the hook is dormant.
+func policyFilePath(repo string) string {
 	if repoDir == "" {
 		return ""
 	}
-	return repoDir + "/auth-policy.json"
+	return repoDir + "/auth-policy-" + repo + ".json"
 }
 
-// checkAuthPolicy returns (denied, message). When no policy file exists or
-// the repo is not listed in the file, always returns (false, "") so default
-// test behavior is unchanged.
+// checkAuthPolicy returns (denied, message). When no policy file exists for
+// the repo, always returns (false, "") so default test behavior is unchanged.
 func checkAuthPolicy(r *http.Request, repo, op, name, ref string) (bool, string) {
-	policyFile := policyFilePath()
+	policyFile := policyFilePath(repo)
 	if policyFile == "" {
 		return false, ""
 	}
@@ -454,14 +446,9 @@ func checkAuthPolicy(r *http.Request, repo, op, name, ref string) (bool, string)
 		return true, fmt.Sprintf("policy: cannot read policy file: %s", err)
 	}
 
-	var p authPolicy
-	if err := json.Unmarshal(by, &p); err != nil {
+	var repoPolicy authPolicy
+	if err := json.Unmarshal(by, &repoPolicy); err != nil {
 		return true, fmt.Sprintf("policy: invalid policy file: %s", err)
-	}
-
-	repoPolicy, governed := p[repo]
-	if !governed {
-		return false, ""
 	}
 
 	_, user, _, _ := extractAuth(r.Header.Get("Authorization"))
@@ -637,10 +624,10 @@ func lfsBatchHandler(w http.ResponseWriter, r *http.Request, id, repo string) {
 		handler := oidHandlers[obj.Oid]
 		action := objs.Operation
 
-		// Opt-in path-level policy check (dormant unless an auth-policy file
-		// is present at $LFSTEST_DIR/auth-policy.json with an entry for this
-		// repo). Denies before any storage action is minted, so the client
-		// never receives an upload/download URL for disallowed objects.
+		// Opt-in path-level policy check (dormant unless a per-repo policy
+		// file is present at $LFSTEST_DIR/auth-policy-<repo>.json). Denies
+		// before any storage action is minted, so the client never receives
+		// an upload/download URL for disallowed objects.
 		//
 		// For uploads, the atomicity pre-pass above is the single decision
 		// point: it either rejected the whole batch (some object denied) or

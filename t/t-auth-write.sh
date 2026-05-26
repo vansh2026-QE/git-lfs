@@ -2,29 +2,34 @@
 
 . "$(dirname "$0")/testlib.sh"
 
-# Path of the shared auth-policy file the test gitserver consults on every
-# batch request. The file is keyed by reponame, so tests in this file (and
-# in parallel test files) isolate themselves by using unique repo names and
-# cleaning their own entries on exit.
-POLICY_FILE="$REMOTEDIR/auth-policy.json"
+# policy_file_for returns the per-repo auth-policy file path the test
+# gitserver consults on every batch request. Scoping the file by reponame
+# (rather than sharing one global JSON keyed by reponame) is what isolates
+# parallel test workers from each other under `prove -j9`.
+policy_file_for() {
+  printf '%s/auth-policy-%s.json' "$REMOTEDIR" "$1"
+}
 
-# write_auth_policy writes a single-repo policy. Args:
+# write_auth_policy writes a per-repo policy. Args:
 #   $1: reponame, $2: JSON for the user->op->[patterns] mapping
 write_auth_policy() {
   local reponame="$1"
   local body="$2"
   mkdir -p "$REMOTEDIR"
-  printf '{ "%s": %s }\n' "$reponame" "$body" > "$POLICY_FILE"
+  printf '%s\n' "$body" > "$(policy_file_for "$reponame")"
 }
 
+# clear_auth_policy removes only the policy file for the given repo, leaving
+# any other concurrently-running test's policy untouched.
 clear_auth_policy() {
-  rm -f "$POLICY_FILE"
+  local reponame="$1"
+  rm -f "$(policy_file_for "$reponame")"
 }
 
 begin_test "auth-write: denied upload aborts push"
 (
   set -e
-  trap clear_auth_policy EXIT
+  trap 'clear_auth_policy "$reponame"' EXIT
 
   reponame="t-auth-write-deny"
   setup_remote_repo "$reponame"
@@ -32,7 +37,7 @@ begin_test "auth-write: denied upload aborts push"
 
   # No policy in effect while we set up. The test gitserver's policy hook
   # is dormant unless the policy file exists.
-  clear_auth_policy
+  clear_auth_policy "$reponame"
 
   git lfs track "*.bin"
   mkdir -p secret
@@ -87,13 +92,13 @@ end_test
 begin_test "auth-write: allowed paths upload normally under policy"
 (
   set -e
-  trap clear_auth_policy EXIT
+  trap 'clear_auth_policy "$reponame"' EXIT
 
   reponame="t-auth-write-allow"
   setup_remote_repo "$reponame"
   clone_repo "$reponame" "$reponame"
 
-  clear_auth_policy
+  clear_auth_policy "$reponame"
 
   git lfs track "*.bin"
   mkdir -p public
@@ -127,13 +132,13 @@ end_test
 begin_test "auth-write: mixed allow/deny in same batch aborts the ref push"
 (
   set -e
-  trap clear_auth_policy EXIT
+  trap 'clear_auth_policy "$reponame"' EXIT
 
   reponame="t-auth-write-mixed"
   setup_remote_repo "$reponame"
   clone_repo "$reponame" "$reponame"
 
-  clear_auth_policy
+  clear_auth_policy "$reponame"
 
   git lfs track "*.bin"
   mkdir -p public secret

@@ -2,23 +2,28 @@
 
 . "$(dirname "$0")/testlib.sh"
 
-# Path of the shared auth-policy file the test gitserver consults on every
-# batch request. The file is keyed by reponame, so tests in this file (and
-# in parallel test files) isolate themselves by using unique repo names and
-# cleaning their own entries on exit.
-POLICY_FILE="$REMOTEDIR/auth-policy.json"
+# policy_file_for returns the per-repo auth-policy file path the test
+# gitserver consults on every batch request. Scoping the file by reponame
+# (rather than sharing one global JSON keyed by reponame) is what isolates
+# parallel test workers from each other under `prove -j9`.
+policy_file_for() {
+  printf '%s/auth-policy-%s.json' "$REMOTEDIR" "$1"
+}
 
-# write_auth_policy writes a single-repo policy. Args:
+# write_auth_policy writes a per-repo policy. Args:
 #   $1: reponame, $2: JSON for the user->op->[patterns] mapping
 write_auth_policy() {
   local reponame="$1"
   local body="$2"
   mkdir -p "$REMOTEDIR"
-  printf '{ "%s": %s }\n' "$reponame" "$body" > "$POLICY_FILE"
+  printf '%s\n' "$body" > "$(policy_file_for "$reponame")"
 }
 
+# clear_auth_policy removes only the policy file for the given repo, leaving
+# any other concurrently-running test's policy untouched.
 clear_auth_policy() {
-  rm -f "$POLICY_FILE"
+  local reponame="$1"
+  rm -f "$(policy_file_for "$reponame")"
 }
 
 # is_lfs_pointer returns success if the file is an LFS pointer (begins with
@@ -32,7 +37,7 @@ is_lfs_pointer() {
 begin_test "auth-read: denied download silently leaves file as pointer"
 (
   set -e
-  trap clear_auth_policy EXIT
+  trap 'clear_auth_policy "$reponame"' EXIT
 
   reponame="t-auth-read-deny"
   setup_remote_repo "$reponame"
@@ -41,7 +46,7 @@ begin_test "auth-read: denied download silently leaves file as pointer"
   # Make sure no policy is in effect while we seed the repo (the test
   # credential helper authenticates as "user", and we'd otherwise need
   # upload grants too just to populate the remote).
-  clear_auth_policy
+  clear_auth_policy "$reponame"
 
   git lfs track "*.bin"
   mkdir -p public secret
@@ -94,13 +99,13 @@ end_test
 begin_test "auth-read: without skipdownloaderrorcodes, denied download aborts smudge"
 (
   set -e
-  trap clear_auth_policy EXIT
+  trap 'clear_auth_policy "$reponame"' EXIT
 
   reponame="t-auth-read-deny-strict"
   setup_remote_repo "$reponame"
   clone_repo "$reponame" "$reponame"
 
-  clear_auth_policy
+  clear_auth_policy "$reponame"
 
   git lfs track "*.bin"
   mkdir -p secret
@@ -135,13 +140,13 @@ end_test
 begin_test "auth-read: allowed paths download normally under policy"
 (
   set -e
-  trap clear_auth_policy EXIT
+  trap 'clear_auth_policy "$reponame"' EXIT
 
   reponame="t-auth-read-allow"
   setup_remote_repo "$reponame"
   clone_repo "$reponame" "$reponame"
 
-  clear_auth_policy
+  clear_auth_policy "$reponame"
 
   git lfs track "*.bin"
   mkdir -p public
